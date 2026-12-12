@@ -1,9 +1,11 @@
 #include "nix/store/derivations.hh"
+#include "nix/store/derivation/masked.hh"
 #include "nix/store/outputs-query.hh"
 #include "nix/store/derivation/structured-attrs.hh"
 #include "nix/store/derivation/full-inputs.hh"
 #include "nix/store/derivation/options.hh"
 #include "nix/store/globals.hh"
+#include "nix/store/keys.hh"
 #include "nix/store/store-open.hh"
 #include "nix/store/nar-info.hh"
 #include "nix/store/realisation.hh"
@@ -87,73 +89,92 @@ const ContentAddress * getDerivationCA(const Derivation & drv)
     return nullptr;
 }
 
-static asio::awaitable<void>
-querySubstitutablePathInfosAsync(Store & store, const StorePathCAMap & paths, SubstitutablePathInfos & infos)
+static asio::awaitable<void> querySubstitutablePathInfosAsync(
+    Store & store,
+    const StorePathCAMap & paths,
+    SubstitutablePathInfos & infos,
+    const std::map<StorePath, std::string> * iaOutputToDrvHash = nullptr,
+    const LautPublicKeys * lautKeys = nullptr)
 {
     if (!settings.getWorkerSettings().useSubstitutes)
         co_return;
 
-    co_await forEachAsync(paths, [&store, &infos](auto path) -> asio::awaitable<void> {
-        std::optional<Error> lastStoresException = std::nullopt;
-        for (auto & sub : getDefaultSubstituters()) {
-            if (lastStoresException.has_value()) {
-                logError(lastStoresException->info());
-                lastStoresException.reset();
-            }
+    co_await forEachAsync(
+        paths, [&store, &infos, iaOutputToDrvHash, lautKeys](auto path) -> asio::awaitable<void> {
+            std::optional<Error> lastStoresException = std::nullopt;
+            for (auto & sub : getDefaultSubstituters()) {
+                if (lastStoresException.has_value()) {
+                    logError(lastStoresException->info());
+                    lastStoresException.reset();
+                }
 
-            auto subPath(path.first);
+                auto subPath(path.first);
 
-            // Recompute store path so that we can use a different store root.
-            if (path.second) {
-                subPath = store.makeFixedOutputPathFromCA(
-                    path.first.name(), ContentAddressWithReferences::withoutRefs(*path.second));
-                if (sub->storeDir == store.storeDir)
-                    assert(subPath == path.first);
-                if (subPath != path.first)
-                    debug(
-                        "replaced path '%s' with '%s' for substituter '%s'",
-                        store.printStorePath(path.first),
-                        sub->printStorePath(subPath),
-                        sub->config.getHumanReadableURI());
-            } else if (sub->storeDir != store.storeDir)
-                continue;
-
-            debug(
-                "checking substituter '%s' for path '%s'",
-                sub->config.getHumanReadableURI(),
-                sub->printStorePath(subPath));
-            try {
-                auto info = co_await callbackToAwaitable<ref<const ValidPathInfo>>(
-                    [subPath, &sub](Callback<ref<const ValidPathInfo>> cb) {
-                        sub->queryPathInfo(subPath, std::move(cb));
-                    });
-
-                if (sub->storeDir != store.storeDir && !(info->isContentAddressed(*sub) && info->references.empty()))
+                // Recompute store path so that we can use a different store root.
+                if (path.second) {
+                    subPath = store.makeFixedOutputPathFromCA(
+                        path.first.name(), ContentAddressWithReferences::withoutRefs(*path.second));
+                    if (sub->storeDir == store.storeDir)
+                        assert(subPath == path.first);
+                    if (subPath != path.first)
+                        debug(
+                            "replaced path '%s' with '%s' for substituter '%s'",
+                            store.printStorePath(path.first),
+                            sub->printStorePath(subPath),
+                            sub->config.getHumanReadableURI());
+                } else if (sub->storeDir != store.storeDir)
                     continue;
 
-                auto narInfo = std::dynamic_pointer_cast<const NarInfo>(std::shared_ptr<const ValidPathInfo>(info));
-                infos.insert_or_assign(
-                    path.first,
-                    SubstitutablePathInfo{
-                        .deriver = info->deriver,
-                        .references = info->references,
-                        .downloadSize = narInfo ? narInfo->fileSize : 0,
-                        .narSize = info->narSize,
-                    });
+                debug(
+                    "checking substituter '%s' for path '%s'",
+                    sub->config.getHumanReadableURI(),
+                    sub->printStorePath(subPath));
+                try {
+                    std::shared_ptr<const ValidPathInfo> info;
+                    if (!path.second && sub->storeDir == store.storeDir && iaOutputToDrvHash && lautKeys
+                        && !lautKeys->empty()) {
+                        if (auto it = iaOutputToDrvHash->find(path.first); it != iaOutputToDrvHash->end()) {
+                            info = co_await callbackToAwaitable<std::shared_ptr<const ValidPathInfo>>(
+                                [subPath, drvHash = it->second, &sub, lautKeys](
+                                    Callback<std::shared_ptr<const ValidPathInfo>> cb) {
+                                    sub->queryLautPathInfo(drvHash, subPath, *lautKeys, std::move(cb));
+                                });
+                        }
+                    }
 
-                break; /* We are done. */
-            } catch (InvalidPath &) {
-            } catch (Error & e) {
-                lastStoresException = std::make_optional(std::move(e));
+                    if (!info) {
+                        info = co_await callbackToAwaitable<ref<const ValidPathInfo>>(
+                            [subPath, &sub](Callback<ref<const ValidPathInfo>> cb) {
+                                sub->queryPathInfo(subPath, std::move(cb));
+                            });
+                    }
+
+                    if (sub->storeDir != store.storeDir && !(info->isContentAddressed(*sub) && info->references.empty()))
+                        continue;
+
+                    auto narInfo = std::dynamic_pointer_cast<const NarInfo>(info);
+                    infos.insert_or_assign(
+                        path.first,
+                        SubstitutablePathInfo{
+                            .deriver = info->deriver,
+                            .references = info->references,
+                            .downloadSize = narInfo ? narInfo->fileSize : 0,
+                            .narSize = info->narSize,
+                        });
+
+                    break; /* We are done. */
+                } catch (InvalidPath &) {
+                } catch (Error & e) {
+                    lastStoresException = std::make_optional(std::move(e));
+                }
             }
-        }
-        if (lastStoresException.has_value()) {
-            if (!settings.getWorkerSettings().tryFallback) {
-                throw std::move(*lastStoresException);
-            } else
-                logError(lastStoresException->info());
-        }
-    });
+            if (lastStoresException.has_value()) {
+                if (!settings.getWorkerSettings().tryFallback) {
+                    throw std::move(*lastStoresException);
+                } else
+                    logError(lastStoresException->info());
+            }
+        });
 }
 
 void Store::querySubstitutablePathInfos(const StorePathCAMap & paths, SubstitutablePathInfos & infos)
@@ -171,6 +192,58 @@ MissingPaths Store::queryMissing(const std::vector<DerivedPath> & targets)
     Activity act(*logger, lvlDebug, actUnknown, "querying info about missing paths");
 
     MissingPaths res;
+    std::map<StorePath, std::string> iaOutputToDrvHash;
+    StorePathSet indexedIaDrvs;
+    auto lautKeys = getDefaultLautPublicKeys();
+
+    auto indexIaClosure = [&](const StorePath & rootDrvPath, const Derivation & rootDrv) {
+        if (indexedIaDrvs.contains(rootDrvPath))
+            return;
+        derivation::ReadDerivation readDrv = [&](const StorePath & p) -> Derivation {
+            return readDerivation(p);
+        };
+        std::vector<std::pair<StorePath, std::optional<Derivation>>> stack;
+        stack.emplace_back(rootDrvPath, rootDrv);
+        while (!stack.empty()) {
+            auto [curPath, optDrv] = std::move(stack.back());
+            stack.pop_back();
+            if (!indexedIaDrvs.insert(curPath).second)
+                continue;
+            Derivation curDrv;
+            if (optDrv) {
+                curDrv = std::move(*optDrv);
+            } else {
+                try {
+                    if (!isValidPath(curPath))
+                        continue;
+                    curDrv = readDerivation(curPath);
+                } catch (Error &) {
+                    continue;
+                }
+            }
+            if (std::holds_alternative<derivation::Type::InputAddressed>(type(curDrv).raw)) {
+                try {
+                    auto masked = derivation::masked::hashInput(*this, readDrv, curDrv);
+                    if (auto * drvHash = std::get_if<derivation::masked::MaskedHash::DrvHash>(&masked.raw)) {
+                        auto hashHex = drvHash->to_string(HashFormat::Base16, false);
+                        for (const auto & [_, out] : curDrv.outputs) {
+                            if (auto * ia = std::get_if<DerivationOutput::InputAddressed>(&out.raw))
+                                iaOutputToDrvHash.insert_or_assign(ia->path, hashHex);
+                        }
+                    }
+                } catch (Error &) {
+                }
+            }
+            for (const auto & input : curDrv.inputs) {
+                if (auto * built = std::get_if<SingleDerivedPath::Built>(&input.raw())) {
+                    if (auto * op = std::get_if<SingleDerivedPath::Opaque>(&built->drvPath->raw())) {
+                        if (!indexedIaDrvs.contains(op->path))
+                            stack.emplace_back(op->path, std::nullopt);
+                    }
+                }
+            }
+        }
+    };
 
     auto mustBuildDrv = [&](const StorePath & drvPath, const Derivation & drv, std::set<DerivedPath> & edges) {
         res.willBuild.insert(drvPath);
@@ -270,6 +343,8 @@ MissingPaths Store::queryMissing(const std::vector<DerivedPath> & targets)
                         bool mustBuild = false;
                         StorePathSet substitutable;
                         auto * cap = getDerivationCA(*drv);
+                        if (!cap && std::holds_alternative<derivation::Type::InputAddressed>(type(*drv).raw))
+                            indexIaClosure(drvPath, *drv);
 
                         /* Query all outputs concurrently (but not in parallel,
                            computeClosure runs on a strand). If any one is not
@@ -280,7 +355,11 @@ MissingPaths Store::queryMissing(const std::vector<DerivedPath> & targets)
 
                             SubstitutablePathInfos infos;
                             co_await querySubstitutablePathInfosAsync(
-                                *this, {{outPath, cap ? std::optional{*cap} : std::nullopt}}, infos);
+                                *this,
+                                {{outPath, cap ? std::optional{*cap} : std::nullopt}},
+                                infos,
+                                &iaOutputToDrvHash,
+                                &lautKeys);
 
                             if (infos.empty())
                                 mustBuild = true;
@@ -302,7 +381,8 @@ MissingPaths Store::queryMissing(const std::vector<DerivedPath> & targets)
                         co_return;
 
                     SubstitutablePathInfos infos;
-                    co_await querySubstitutablePathInfosAsync(*this, {{bo.path, std::nullopt}}, infos);
+                    co_await querySubstitutablePathInfosAsync(
+                        *this, {{bo.path, std::nullopt}}, infos, &iaOutputToDrvHash, &lautKeys);
 
                     if (infos.empty()) {
                         res.unknown.insert(bo.path);
