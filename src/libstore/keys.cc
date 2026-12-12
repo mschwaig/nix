@@ -17,8 +17,8 @@ PublicKeys getDefaultPublicKeys()
             PublicKey key(s);
             publicKeys.emplace(key.name, key);
         } catch (Error & e) {
-            // Do not warn if `s` is a valid algorithm-typed laut public key
-            // (e.g. ECDSA P-384), which is loaded by `getDefaultLautPublicKeys()`.
+            // Do not warn if `s` is a valid post-quantum laut public key
+            // (ML-DSA-65), which is loaded by `getDefaultLautPublicKeys()`.
             try {
                 (void) LautPublicKey::parse(s);
             } catch (Error &) {
@@ -53,7 +53,7 @@ LautPublicKeys getDefaultLautPublicKeys()
 
     auto addUnique = [&](LautPublicKey k) {
         for (const auto & existing : keys) {
-            if (existing.algorithm == k.algorithm && existing.spkiDer == k.spkiDer)
+            if (existing.spkiDer == k.spkiDer)
                 return;
         }
         keys.push_back(std::move(k));

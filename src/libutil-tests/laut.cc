@@ -5,42 +5,40 @@
 
 namespace nix {
 
-TEST(LautKeys, RoundTripEcdsaP384AndEd25519Ph)
+TEST(LautKeys, RoundTripMlDsa65Dsse)
 {
-    for (auto alg : {LautKeyAlgorithm::EcdsaP384, LautKeyAlgorithm::Ed25519Ph}) {
-        auto sk = LautSecretKey::generate("builderA", alg);
-        auto pk = sk.toPublicKey();
-        auto spec = pk.toSpecString();
-        auto parsedPk = LautPublicKey::parse(spec);
-        EXPECT_EQ(parsedPk.algorithm, alg);
-        EXPECT_EQ(parsedPk.spkiDer, pk.spkiDer);
-        EXPECT_EQ(parsedPk.builderId(), pk.builderId());
-        EXPECT_EQ(parsedPk.sshKeyHint(), pk.sshKeyHint());
+    auto sk = LautSecretKey::generate("builderA");
+    auto pk = sk.toPublicKey();
+    auto spec = pk.toSpecString();
+    EXPECT_NE(spec.find(":ml-dsa-65:"), std::string::npos);
 
-        auto serializedSk = sk.toString();
-        auto parsedSk = LautSecretKey::parse(serializedSk, "builderA");
-        EXPECT_EQ(parsedSk.toPublicKey().spkiDer, pk.spkiDer);
+    auto parsedPk = LautPublicKey::parse(spec);
+    EXPECT_EQ(parsedPk.name, "builderA");
+    EXPECT_EQ(parsedPk.spkiDer, pk.spkiDer);
+    EXPECT_EQ(parsedPk.keyId(), "sha256:" + pk.spkiFingerprintHex());
+    EXPECT_EQ(parsedPk.builderId(), pk.builderId());
 
-        auto pae = dssePae("application/vnd.in-toto+json", R"({"hello":"world"})");
-        auto sig = parsedSk.signPae(pae);
-        EXPECT_TRUE(parsedPk.verifyPae(pae, sig));
-        EXPECT_FALSE(parsedPk.verifyPae(pae + "x", sig));
-    }
+    auto serializedSk = sk.toString();
+    EXPECT_TRUE(serializedSk.starts_with("-----BEGIN PRIVATE KEY-----"));
+    auto parsedSk = LautSecretKey::parse(serializedSk, "builderA");
+    EXPECT_EQ(parsedSk.toPublicKey().spkiDer, pk.spkiDer);
+
+    auto pae = dssePae("application/vnd.in-toto+json", R"({"hello":"world"})");
+    auto sig = parsedSk.signPae(pae);
+    EXPECT_EQ(sig.size(), 3309U);
+    EXPECT_TRUE(parsedPk.verifyPae(pae, sig));
+    EXPECT_FALSE(parsedPk.verifyPae(pae + "x", sig));
+
+    auto badSig = sig;
+    badSig[0] ^= 0xFF;
+    EXPECT_FALSE(parsedPk.verifyPae(pae, badSig));
 }
 
-TEST(LautKeys, PureEd25519RejectedUnderEd25519Ph)
+TEST(LautKeys, RejectsLegacyEd25519Keys)
 {
     auto legacySk = SecretKey::generate("legacy-1");
-    auto lautPk = LautPublicKey::parse(legacySk.toPublicKey().to_string());
-    EXPECT_EQ(lautPk.algorithm, LautKeyAlgorithm::Ed25519Ph);
-
-    auto pae = dssePae("application/vnd.in-toto+json", "payload");
-    auto pureSig = legacySk.signDetached(pae);
-    EXPECT_FALSE(lautPk.verifyPae(pae, pureSig.sig));
-
-    auto lautSk = LautSecretKey::parse(legacySk.to_string());
-    auto phSig = lautSk.signPae(pae);
-    EXPECT_TRUE(lautPk.verifyPae(pae, phSig));
+    EXPECT_THROW(LautPublicKey::parse(legacySk.toPublicKey().to_string()), Error);
+    EXPECT_THROW(LautSecretKey::parse(legacySk.to_string()), Error);
 }
 
 TEST(LautKeys, DssePaeVector)

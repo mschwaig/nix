@@ -404,26 +404,20 @@ std::string createLautIaDirectBundle(
     std::string payloadBytes = statement.dump();
     std::string paeBytes = dssePae(LAUT_PAYLOAD_TYPE, payloadBytes);
     std::string sigBytes = key.signPae(paeBytes);
-    std::string hint = pub.sshKeyHint();
 
-    nlohmann::json bundle = {
-        {"mediaType", std::string(LAUT_BUNDLE_MEDIA_TYPE)},
-        {"verificationMaterial", {{"publicKey", {{"hint", hint}}}}},
-        {"dsseEnvelope",
-         {
-             {"payloadType", std::string(LAUT_PAYLOAD_TYPE)},
-             {"payload", base64::encode(std::as_bytes(std::span(payloadBytes.data(), payloadBytes.size())))},
-             {"signatures",
-              nlohmann::json::array({
-                  {
-                      {"keyid", hint},
-                      {"sig", base64::encode(std::as_bytes(std::span(sigBytes.data(), sigBytes.size())))},
-                  },
-              })},
-         }},
+    nlohmann::json envelope = {
+        {"payloadType", std::string(LAUT_PAYLOAD_TYPE)},
+        {"payload", base64::encode(std::as_bytes(std::span(payloadBytes.data(), payloadBytes.size())))},
+        {"signatures",
+         nlohmann::json::array({
+             {
+                 {"keyid", pub.keyId()},
+                 {"sig", base64::encode(std::as_bytes(std::span(sigBytes.data(), sigBytes.size())))},
+             },
+         })},
     };
 
-    return bundle.dump();
+    return envelope.dump();
 }
 
 std::optional<VerifiedLautIaBundle> verifyLautIaDirectBundleLine(
@@ -435,48 +429,24 @@ std::optional<VerifiedLautIaBundle> verifyLautIaDirectBundleLine(
     if (publicKeys.empty() || bundleLine.empty() || bundleLine.size() > LAUT_MAX_OBJECT_BYTES)
         return std::nullopt;
 
-    auto bundleOpt = parseLautJsonUnique(bundleLine);
-    if (!bundleOpt || !bundleOpt->is_object())
+    auto envOpt = parseLautJsonUnique(bundleLine);
+    if (!envOpt || !envOpt->is_object())
         return std::nullopt;
-    const auto & bundle = *bundleOpt;
+    const auto & env = *envOpt;
 
-    // Reject unknown top-level container fields (matches Rust `deny_unknown_fields`).
-    for (auto & [k, _] : bundle.items()) {
-        if (k != "mediaType" && k != "verificationMaterial" && k != "dsseEnvelope")
+    // Plain DSSE v1.0 carries strictly `payloadType`, `payload`, `signatures`
+    // (lines carrying `mediaType`, such as Sigstore bundles, are cleanly skipped).
+    for (auto & [k, _] : env.items()) {
+        if (k != "payloadType" && k != "payload" && k != "signatures")
             return std::nullopt;
     }
 
-    auto mtIt = bundle.find("mediaType");
-    if (mtIt == bundle.end() || !mtIt->is_string())
-        return std::nullopt;
-    const auto & mediaType = mtIt->get_ref<const std::string &>();
-    if (mediaType != LAUT_BUNDLE_MEDIA_TYPE && mediaType != LAUT_BUNDLE_MEDIA_TYPE_ALT)
-        return std::nullopt;
-
-    auto vmIt = bundle.find("verificationMaterial");
-    auto envIt = bundle.find("dsseEnvelope");
-    if (vmIt == bundle.end() || !vmIt->is_object() || envIt == bundle.end() || !envIt->is_object())
-        return std::nullopt;
-
-    for (auto & [k, _] : vmIt->items()) {
-        if (k != "publicKey" && k != "tlogEntries" && k != "timestampVerificationData")
-            return std::nullopt;
-    }
-    auto pkIt = vmIt->find("publicKey");
-    if (pkIt == vmIt->end() || !pkIt->is_object())
-        return std::nullopt;
-    auto hintIt = pkIt->find("hint");
-    if (hintIt == pkIt->end() || !hintIt->is_string())
-        return std::nullopt;
-    const auto & vmHint = hintIt->get_ref<const std::string &>();
-
-    const auto & env = *envIt;
     auto ptIt = env.find("payloadType");
-    auto payloadIt = env.find("payload");
+    auto payloadB64It = env.find("payload");
     auto sigsIt = env.find("signatures");
     if (ptIt == env.end() || !ptIt->is_string() || ptIt->get_ref<const std::string &>() != LAUT_PAYLOAD_TYPE)
         return std::nullopt;
-    if (payloadIt == env.end() || !payloadIt->is_string())
+    if (payloadB64It == env.end() || !payloadB64It->is_string())
         return std::nullopt;
     if (sigsIt == env.end() || !sigsIt->is_array() || sigsIt->size() != 1)
         return std::nullopt;
@@ -484,34 +454,50 @@ std::optional<VerifiedLautIaBundle> verifyLautIaDirectBundleLine(
     const auto & sigEntry = (*sigsIt)[0];
     if (!sigEntry.is_object())
         return std::nullopt;
+    for (auto & [k, _] : sigEntry.items()) {
+        if (k != "keyid" && k != "sig")
+            return std::nullopt;
+    }
     auto sigB64It = sigEntry.find("sig");
     if (sigB64It == sigEntry.end() || !sigB64It->is_string())
         return std::nullopt;
+
+    // Non-authoritative O(1) key routing via `keyid` before decoding payload:
+    // if `keyid` is present and non-empty, only consider keys matching `keyId()`;
+    // if omitted/empty, fall back to trying all configured keys.
+    std::string_view keyidHint;
     if (auto kidIt = sigEntry.find("keyid"); kidIt != sigEntry.end()) {
         if (!kidIt->is_string())
             return std::nullopt;
-        const auto & keyid = kidIt->get_ref<const std::string &>();
-        if (!keyid.empty() && keyid != vmHint)
-            return std::nullopt;
+        keyidHint = kidIt->get_ref<const std::string &>();
     }
+
+    std::vector<const LautPublicKey *> candidates;
+    for (const auto & key : publicKeys) {
+        if (keyidHint.empty() || key.keyId() == keyidHint)
+            candidates.push_back(&key);
+    }
+    if (candidates.empty())
+        return std::nullopt;
 
     std::string payloadBytes;
     std::string sigBytes;
     try {
-        payloadBytes = decodeDsseBase64(payloadIt->get_ref<const std::string &>());
+        payloadBytes = decodeDsseBase64(payloadB64It->get_ref<const std::string &>());
         sigBytes = decodeDsseBase64(sigB64It->get_ref<const std::string &>());
     } catch (...) {
         return std::nullopt;
     }
+    if (payloadBytes.empty())
+        return std::nullopt;
 
     std::string paeBytes = dssePae(LAUT_PAYLOAD_TYPE, payloadBytes);
 
-    // Find a configured trusted key whose cryptographic verification succeeds.
     const LautPublicKey * matchedKey = nullptr;
-    for (const auto & key : publicKeys) {
+    for (const auto * key : candidates) {
         try {
-            if (key.verifyPae(paeBytes, sigBytes)) {
-                matchedKey = &key;
+            if (key->verifyPae(paeBytes, sigBytes)) {
+                matchedKey = key;
                 break;
             }
         } catch (...) {

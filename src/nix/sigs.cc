@@ -150,7 +150,7 @@ static auto rCmdSign = registerCommand2<CmdSign>({"store", "sign"});
 struct CmdKeyGenerateSecret : Command
 {
     std::string keyName;
-    LautKeyAlgorithm keyType = LautKeyAlgorithm::Ed25519Ph;
+    std::string keyType = "ed25519";
 
     CmdKeyGenerateSecret()
     {
@@ -164,9 +164,13 @@ struct CmdKeyGenerateSecret : Command
 
         addFlag({
             .longName = "key-type",
-            .description = "Cryptographic key algorithm (`ed25519` or `ecdsa-p384`). Defaults to `ed25519`.",
+            .description = "Cryptographic key algorithm (`ed25519` or `ml-dsa-65`). Defaults to `ed25519`.",
             .labels = {"algorithm"},
-            .handler = {[this](std::string s) { keyType = parseLautKeyAlgorithm(s); }},
+            .handler = {[this](std::string s) {
+                if (s != "ed25519" && s != "ml-dsa-65")
+                    throw UsageError("unsupported key algorithm '%s' (expected 'ed25519' or 'ml-dsa-65')", s);
+                keyType = std::move(s);
+            }},
         });
     }
 
@@ -185,10 +189,10 @@ struct CmdKeyGenerateSecret : Command
     void run() override
     {
         logger->stop();
-        if (keyType == LautKeyAlgorithm::Ed25519Ph)
+        if (keyType == "ed25519")
             writeFull(getStandardOutput(), SecretKey::generate(keyName).to_string());
         else
-            writeFull(getStandardOutput(), LautSecretKey::generate(keyName, keyType).toString());
+            writeFull(getStandardOutput(), LautSecretKey::generate(keyName).toString());
     }
 };
 
