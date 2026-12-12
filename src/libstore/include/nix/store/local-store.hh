@@ -231,6 +231,7 @@ private:
         uint64_t availAfterGC = std::numeric_limits<uint64_t>::max();
 
         std::unique_ptr<PublicKeys> publicKeys;
+        std::unique_ptr<LautPublicKeys> lautPublicKeys;
     };
 
     /**
@@ -251,6 +252,7 @@ public:
 private:
 
     const PublicKeys & getPublicKeys();
+    const LautPublicKeys & getLautPublicKeys();
 
 public:
 

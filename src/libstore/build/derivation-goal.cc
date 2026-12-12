@@ -123,6 +123,8 @@ DerivationGoal::init(bool storeDerivation, std::map<StorePath, SingleDerivedPath
                 }
             } else {
                 auto * cap = getDerivationCA(*drv);
+                if (!cap && std::holds_alternative<derivation::Type::InputAddressed>(type(*drv).raw))
+                    worker.registerIaDrvClosure(drvPath, *drv);
                 auto pathGoal = upcast_goal(worker.makePathSubstitutionGoal(
                     checkResult->first.outPath,
                     buildMode == bmRepair ? Repair : NoRepair,

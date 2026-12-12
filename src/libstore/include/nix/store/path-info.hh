@@ -1,6 +1,7 @@
 #pragma once
 ///@file
 
+#include "nix/util/signature/laut.hh"
 #include "nix/util/signature/signer.hh"
 #include "nix/store/path.hh"
 #include "nix/util/hash.hh"
@@ -99,6 +100,24 @@ struct UnkeyedValidPathInfo
     std::set<Signature> sigs;
 
     /**
+     * In-memory serialized Sigstore Bundle v0.3 (`ia/v1`) lines authenticating
+     * this store object alongside (or instead of) legacy `sigs`.
+     */
+    std::set<std::string> lautBundles;
+
+    /**
+     * In-memory derivation metadata attached during `copyPaths` so a
+     * `BinaryCacheStore` can sign and publish one `laut/nix-ia-drv-modulo/<hash>`
+     * bundle per derivation covering all of its outputs.
+     */
+    struct LautDrvMeta
+    {
+        std::string drvModuloHashHex;
+        std::string outputName;
+    };
+    std::optional<LautDrvMeta> lautDrvMeta;
+
+    /**
      * If non-empty, an assertion that the path is content-addressed,
      * i.e., that the store path is computed from a cryptographic hash
      * of the contents of the path, plus some other bits of data like
@@ -195,6 +214,12 @@ struct ValidPathInfo : virtual UnkeyedValidPathInfo
      * is content-addressed.
      */
     size_t checkSignatures(const StoreDirConfig & store, const PublicKeys & publicKeys) const;
+
+    /**
+     * Return the number of valid `lautBundles` on this path info that were
+     * produced by one of `lautPublicKeys` and match this path's metadata.
+     */
+    size_t checkLautSignatures(const StoreDirConfig & store, const LautPublicKeys & lautPublicKeys) const;
 
     /**
      * Verify a single signature.

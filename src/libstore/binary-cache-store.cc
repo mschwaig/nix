@@ -2,6 +2,8 @@
 #include "nix/store/binary-cache-store.hh"
 #include "nix/util/compression.hh"
 #include "nix/store/derivations.hh"
+#include "nix/store/globals.hh"
+#include "nix/store/laut.hh"
 #include "nix/util/source-accessor.hh"
 #include "nix/store/nar-info-disk-cache.hh"
 #include "nix/store/nar-info.hh"
@@ -35,14 +37,31 @@ void NoSuchBinaryCacheFile::anchor() {}
 BinaryCacheStore::BinaryCacheStore(Config & config)
     : config{config}
 {
+    auto addKeyFile = [&](const std::filesystem::path & keyPath) {
+        auto content = readFile(keyPath);
+        bool added = false;
+        try {
+            signers.push_back(std::make_unique<LocalSigner>(SecretKey{content}));
+            added = true;
+        } catch (Error &) {
+        }
+        try {
+            lautSigners.push_back(LautSecretKey::parse(content, keyPath.filename().string()));
+            added = true;
+        } catch (Error & e) {
+            if (!added)
+                throw;
+        }
+    };
+
     if (auto & skf = config.secretKeyFile.get())
-        signers.push_back(std::make_unique<LocalSigner>(SecretKey{readFile(*skf)}));
+        addKeyFile(*skf);
 
     if (config.secretKeyFiles != "") {
         std::stringstream ss(config.secretKeyFiles);
         std::string keyPath;
         while (std::getline(ss, keyPath, ',')) {
-            signers.push_back(std::make_unique<LocalSigner>(SecretKey{readFile(keyPath)}));
+            addKeyFile(keyPath);
         }
     }
 
@@ -275,7 +294,31 @@ ref<NarInfo> BinaryCacheStore::uploadData(Source & narSource, RepairFlag repair,
     return narInfo;
 }
 
-void BinaryCacheStore::uploadNarInfo(ref<NarInfo> narInfo)
+void BinaryCacheStore::uploadLautBundlesForDerivation(
+    const std::string & drvModuloHashHex,
+    const std::vector<std::pair<std::string, ref<const NarInfo>>> & outputs)
+{
+    if (lautSigners.empty() || outputs.empty())
+        return;
+
+    std::vector<std::string> newLines;
+    newLines.reserve(lautSigners.size());
+    for (const auto & signer : lautSigners) {
+        newLines.push_back(createLautIaDirectBundle(drvModuloHashHex, outputs, *this, signer, nixVersion));
+    }
+
+    auto cachePath = makeLautIaCachePath(drvModuloHashHex);
+    std::optional<std::string> existing;
+    try {
+        existing = getFile(cachePath);
+    } catch (Error &) {
+    }
+    auto merged = mergeLautJsonlCollection(
+        existing ? std::optional<std::string_view>{*existing} : std::nullopt, newLines);
+    upsertFile(cachePath, std::move(merged), "application/x-ndjson");
+}
+
+void BinaryCacheStore::uploadNarInfo(ref<NarInfo> narInfo, bool publishLaut)
 {
     /* Verify that all references are valid. This may do some .narinfo
        reads, but typically they'll already be cached. */
@@ -294,6 +337,12 @@ void BinaryCacheStore::uploadNarInfo(ref<NarInfo> narInfo)
 
     /* Atomically write the NAR info file.*/
     writeNarInfo(narInfo);
+
+    if (publishLaut && narInfo->lautDrvMeta && !lautSigners.empty()) {
+        uploadLautBundlesForDerivation(
+            narInfo->lautDrvMeta->drvModuloHashHex,
+            {{narInfo->lautDrvMeta->outputName, narInfo}});
+    }
 }
 
 ref<const ValidPathInfo> BinaryCacheStore::addToStoreCommon(
@@ -443,11 +492,33 @@ void BinaryCacheStore::addMultipleToStore(
                         if (!repair && isValidPath(info.path))
                             return;
                         auto narInfo = narInfos_.lock()->at(n.path);
-                        uploadNarInfo(narInfo);
+                        uploadNarInfo(narInfo, /*publishLaut=*/false);
                     },
                 },
                 node);
         });
+
+    /* Group all uploaded outputs by derivation (`nix-ia-drv-modulo`) and emit
+       a single laut `ia/v1` bundle per derivation covering all of its outputs. */
+    if (!lautSigners.empty()) {
+        std::map<std::string, std::map<std::string, ref<const NarInfo>>> byDrv;
+        {
+            auto narInfos = narInfos_.lock();
+            for (const auto & [path, narInfo] : *narInfos) {
+                if (narInfo->lautDrvMeta) {
+                    byDrv[narInfo->lautDrvMeta->drvModuloHashHex].insert_or_assign(
+                        narInfo->lautDrvMeta->outputName, narInfo);
+                }
+            }
+        }
+        for (const auto & [drvHash, outMap] : byDrv) {
+            std::vector<std::pair<std::string, ref<const NarInfo>>> outputs;
+            outputs.reserve(outMap.size());
+            for (const auto & [outName, narInfo] : outMap)
+                outputs.emplace_back(outName, narInfo);
+            uploadLautBundlesForDerivation(drvHash, outputs);
+        }
+    }
 }
 
 StorePath BinaryCacheStore::addToStoreFromDump(
@@ -598,6 +669,108 @@ void BinaryCacheStore::queryPathInfoUncached(
                         callbackPtr->rethrow();
                     }
                 }});
+    } catch (...) {
+        callbackPtr->rethrow();
+    }
+}
+
+void BinaryCacheStore::queryLautPathInfo(
+    const std::string & drvModuloHashHex,
+    const StorePath & storePath,
+    const LautPublicKeys & lautPublicKeys,
+    Callback<std::shared_ptr<const ValidPathInfo>> callback) noexcept
+{
+    auto callbackPtr = std::make_shared<decltype(callback)>(std::move(callback));
+
+    try {
+        if (lautPublicKeys.empty()) {
+            (*callbackPtr)(nullptr);
+            return;
+        }
+
+        // Fast path: check in-memory derivation cache or attach to an in-flight
+        // fetch so multi-output derivations trigger at most ONE network request
+        // and ONE signature verification.
+        bool shouldFetch = false;
+        std::shared_ptr<const ValidPathInfo> immediateHit;
+        bool foundCompleted = false;
+        {
+            auto cache = lautDrvCache.lock();
+            auto it = cache->find(drvModuloHashHex);
+            if (it != cache->end()) {
+                if (it->second.done) {
+                    foundCompleted = true;
+                    if (auto outIt = it->second.outputs.find(storePath); outIt != it->second.outputs.end())
+                        immediateHit = std::shared_ptr<NarInfo>(outIt->second);
+                } else {
+                    it->second.waiters.emplace_back(storePath, callbackPtr);
+                }
+            } else {
+                auto & entry = (*cache)[drvModuloHashHex];
+                entry.waiters.emplace_back(storePath, callbackPtr);
+                shouldFetch = true;
+            }
+        }
+
+        if (foundCompleted) {
+            (*callbackPtr)(std::move(immediateHit));
+            return;
+        }
+        if (!shouldFetch)
+            return;
+
+        auto cachePath = makeLautIaCachePath(drvModuloHashHex);
+        auto keysCopy = std::make_shared<LautPublicKeys>(lautPublicKeys);
+
+        getFile(
+            cachePath,
+            {[this, drvModuloHashHex, keysCopy](std::future<std::optional<std::string>> fut) {
+                std::vector<std::pair<StorePath, std::shared_ptr<Callback<std::shared_ptr<const ValidPathInfo>>>>>
+                    waiters;
+                std::map<StorePath, ref<NarInfo>> verified;
+                std::exception_ptr err;
+
+                try {
+                    auto data = fut.get();
+                    if (data) {
+                        verified = verifyLautIaDirectCollection(drvModuloHashHex, *data, *this, *keysCopy);
+                        if (pathInfoCache) {
+                            auto pcache = pathInfoCache->lock();
+                            for (const auto & [sp, narInfo] : verified) {
+                                pcache->upsert(
+                                    sp,
+                                    PathInfoCacheValue{.value = std::shared_ptr<NarInfo>(narInfo)});
+                            }
+                        }
+                    }
+                } catch (...) {
+                    err = std::current_exception();
+                }
+
+                {
+                    auto cache = lautDrvCache.lock();
+                    auto it = cache->find(drvModuloHashHex);
+                    if (it != cache->end()) {
+                        waiters = std::move(it->second.waiters);
+                        if (err) {
+                            cache->erase(it);
+                        } else {
+                            it->second.outputs = verified;
+                            it->second.done = true;
+                        }
+                    }
+                }
+
+                for (auto & [wantedPath, cb] : waiters) {
+                    if (err) {
+                        cb->rethrow(err);
+                    } else if (auto outIt = verified.find(wantedPath); outIt != verified.end()) {
+                        (*cb)(std::shared_ptr<NarInfo>(outIt->second));
+                    } else {
+                        (*cb)(nullptr);
+                    }
+                }
+            }});
     } catch (...) {
         callbackPtr->rethrow();
     }

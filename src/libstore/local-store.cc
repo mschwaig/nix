@@ -1071,9 +1071,18 @@ const PublicKeys & LocalStore::getPublicKeys()
     return *state->publicKeys;
 }
 
+const LautPublicKeys & LocalStore::getLautPublicKeys()
+{
+    auto state(_state->lock());
+    if (!state->lautPublicKeys)
+        state->lautPublicKeys = std::make_unique<LautPublicKeys>(getDefaultLautPublicKeys());
+    return *state->lautPublicKeys;
+}
+
 bool LocalStore::pathInfoIsUntrusted(const ValidPathInfo & info)
 {
-    return config->requireSigs && !info.checkSignatures(*this, getPublicKeys());
+    return config->requireSigs && !info.checkSignatures(*this, getPublicKeys())
+           && !info.checkLautSignatures(*this, getLautPublicKeys());
 }
 
 bool LocalStore::realisationIsUntrusted(const Realisation & realisation)

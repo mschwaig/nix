@@ -83,11 +83,25 @@ Goal::Co<BuildResult> PathSubstitutionGoal::substitute(RepairFlag repair, std::o
             co_return std::nullopt;
         }
 
-        try {
-            info = co_await callbackToAwaitable<ref<const ValidPathInfo>>(
-                [sub, path = subPath.value_or(storePath)](auto cb) { sub->queryPathInfo(path, std::move(cb)); });
-        } catch (InvalidPath &) {
-            co_return std::nullopt;
+        if (!ca && sub->storeDir == worker.store.storeDir) {
+            if (auto drvModuloHash = worker.lookupIaDrvModuloHash(storePath)) {
+                const auto & lautKeys = worker.getLautPublicKeys();
+                if (!lautKeys.empty()) {
+                    info = co_await callbackToAwaitable<std::shared_ptr<const ValidPathInfo>>(
+                        [sub, drvModuloHash = *drvModuloHash, path = storePath, &lautKeys](auto cb) {
+                            sub->queryLautPathInfo(drvModuloHash, path, lautKeys, std::move(cb));
+                        });
+                }
+            }
+        }
+
+        if (!info) {
+            try {
+                info = co_await callbackToAwaitable<ref<const ValidPathInfo>>(
+                    [sub, path = subPath.value_or(storePath)](auto cb) { sub->queryPathInfo(path, std::move(cb)); });
+            } catch (InvalidPath &) {
+                co_return std::nullopt;
+            }
         }
 
         if (info->path != storePath) {

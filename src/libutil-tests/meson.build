@@ -60,6 +60,7 @@ sources = files(
   'hash.cc',
   'hilite.cc',
   'json-utils.cc',
+  'laut.cc',
   'local-keys.cc',
   'logging.cc',
   'lru-cache.cc',

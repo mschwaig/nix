@@ -1,4 +1,6 @@
 #include "nix/store/local-store.hh"
+#include "nix/store/keys.hh"
+#include "nix/store/derivation/masked.hh"
 #include "nix/store/machines.hh"
 #include "nix/store/store-open.hh"
 #include "nix/store/build/worker.hh"
@@ -48,6 +50,81 @@ Worker::~Worker()
     assert(expectedSubstitutions == 0);
     assert(expectedDownloadSize == 0);
     assert(expectedNarSize == 0);
+}
+
+void Worker::registerIaDrvClosure(const StorePath & rootDrvPath, const Derivation & rootDrv)
+{
+    if (indexedIaDrvs.contains(rootDrvPath))
+        return;
+
+    derivation::ReadDerivation readDrv = [&](const StorePath & p) -> Derivation {
+        if (evalStore.isValidPath(p))
+            return evalStore.readDerivation(p);
+        return store.readDerivation(p);
+    };
+
+    std::vector<std::pair<StorePath, std::optional<Derivation>>> stack;
+    stack.emplace_back(rootDrvPath, rootDrv);
+
+    while (!stack.empty()) {
+        auto [curPath, optDrv] = std::move(stack.back());
+        stack.pop_back();
+        if (!indexedIaDrvs.insert(curPath).second)
+            continue;
+
+        Derivation curDrv;
+        if (optDrv) {
+            curDrv = std::move(*optDrv);
+        } else {
+            try {
+                if (evalStore.isValidPath(curPath))
+                    curDrv = evalStore.readDerivation(curPath);
+                else if (store.isValidPath(curPath))
+                    curDrv = store.readDerivation(curPath);
+                else
+                    continue;
+            } catch (Error &) {
+                continue;
+            }
+        }
+
+        if (std::holds_alternative<derivation::Type::InputAddressed>(type(curDrv).raw)) {
+            try {
+                auto masked = derivation::masked::hashInput(store, readDrv, curDrv);
+                if (auto * drvHash = std::get_if<derivation::masked::MaskedHash::DrvHash>(&masked.raw)) {
+                    auto hashHex = drvHash->to_string(HashFormat::Base16, false);
+                    for (const auto & [_, out] : curDrv.outputs) {
+                        if (auto * ia = std::get_if<DerivationOutput::InputAddressed>(&out.raw))
+                            iaOutputToDrvModuloHash.insert_or_assign(ia->path, hashHex);
+                    }
+                }
+            } catch (Error &) {
+            }
+        }
+
+        for (const auto & input : curDrv.inputs) {
+            if (auto * built = std::get_if<SingleDerivedPath::Built>(&input.raw())) {
+                if (auto * op = std::get_if<SingleDerivedPath::Opaque>(&built->drvPath->raw())) {
+                    if (!indexedIaDrvs.contains(op->path))
+                        stack.emplace_back(op->path, std::nullopt);
+                }
+            }
+        }
+    }
+}
+
+std::optional<std::string> Worker::lookupIaDrvModuloHash(const StorePath & storePath) const
+{
+    if (auto it = iaOutputToDrvModuloHash.find(storePath); it != iaOutputToDrvModuloHash.end())
+        return it->second;
+    return std::nullopt;
+}
+
+const LautPublicKeys & Worker::getLautPublicKeys()
+{
+    if (!lautPublicKeys)
+        lautPublicKeys = getDefaultLautPublicKeys();
+    return *lautPublicKeys;
 }
 
 template<class G, typename... Args>

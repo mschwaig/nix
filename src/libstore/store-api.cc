@@ -6,6 +6,7 @@
 #include "nix/store/derived-path.hh"
 #include "nix/store/realisation.hh"
 #include "nix/store/derivations.hh"
+#include "nix/store/derivation/masked.hh"
 #include "nix/store/derivation/resolution.hh"
 #include "nix/store/derivation/aterm.hh"
 #include "nix/store/store-api.hh"
@@ -956,6 +957,45 @@ static StorePath computeStorePathForDst(const Store & srcStore, const Store & ds
     return storePathForDst;
 }
 
+void Store::queryLautPathInfo(
+    const std::string &,
+    const StorePath &,
+    const LautPublicKeys &,
+    Callback<std::shared_ptr<const ValidPathInfo>> callback) noexcept
+{
+    callback(nullptr);
+}
+
+static std::optional<UnkeyedValidPathInfo::LautDrvMeta>
+computeLautDrvMeta(Store & srcStore, const ValidPathInfo & info)
+{
+    if (!info.deriver)
+        return std::nullopt;
+    try {
+        if (!srcStore.isValidPath(*info.deriver))
+            return std::nullopt;
+        auto drv = srcStore.readDerivation(*info.deriver);
+        if (!std::holds_alternative<derivation::Type::InputAddressed>(type(drv).raw))
+            return std::nullopt;
+        auto masked = derivation::masked::hashInput(srcStore, drv);
+        auto * drvHash = std::get_if<derivation::masked::MaskedHash::DrvHash>(&masked.raw);
+        if (!drvHash)
+            return std::nullopt;
+        for (const auto & [outName, out] : drv.outputs) {
+            if (auto * ia = std::get_if<DerivationOutput::InputAddressed>(&out.raw); ia && ia->path == info.path) {
+                return UnkeyedValidPathInfo::LautDrvMeta{
+                    .drvModuloHashHex = drvHash->to_string(HashFormat::Base16, false),
+                    .outputName = outName,
+                };
+            }
+        }
+    } catch (Error &) {
+        // Best-effort: if the deriver or one of its input derivations is absent
+        // locally, skip attaching laut derivation metadata.
+    }
+    return std::nullopt;
+}
+
 void copyStorePath(
     Store & srcStore, Store & dstStore, const StorePath & storePath, RepairFlag repair, CheckSigsFlag checkSigs)
 {
@@ -990,6 +1030,14 @@ void copyStorePath(
         auto info2 = make_ref<ValidPathInfo>(*info);
         info2->ultimate = false;
         info = info2;
+    }
+
+    if (!info->lautDrvMeta && info->deriver) {
+        if (auto meta = computeLautDrvMeta(srcStore, *info)) {
+            auto info2 = make_ref<ValidPathInfo>(*info);
+            info2->lautDrvMeta = std::move(meta);
+            info = info2;
+        }
     }
 
     /* Synchronisation point for testing, see tests/functional/binary-cache.sh:
@@ -1107,6 +1155,8 @@ std::map<StorePath, StorePath> copyPaths(
 
         ValidPathInfo infoForDst = *info;
         infoForDst.path = storePathForDst;
+        if (!infoForDst.lautDrvMeta && info->deriver && storePathForDst == info->path)
+            infoForDst.lautDrvMeta = computeLautDrvMeta(srcStore, *info);
 
         auto source = sinkToSource([&, narSize = info->narSize](Sink & sink) {
             // We can reasonably assume that the copy will happen whenever we

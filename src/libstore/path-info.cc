@@ -1,5 +1,6 @@
 #include <nlohmann/json.hpp>
 
+#include "nix/store/laut.hh"
 #include "nix/store/path-info.hh"
 #include "nix/store/store-api.hh"
 #include "nix/util/json-utils.hh"
@@ -131,6 +132,18 @@ size_t ValidPathInfo::checkSignatures(const StoreDirConfig & store, const Public
     size_t good = 0;
     for (auto & sig : sigs)
         if (checkSignature(store, publicKeys, sig))
+            good++;
+    return good;
+}
+
+size_t ValidPathInfo::checkLautSignatures(const StoreDirConfig & store, const LautPublicKeys & lautPublicKeys) const
+{
+    if (isContentAddressed(store))
+        return maxSigs;
+
+    size_t good = 0;
+    for (const auto & bundle : lautBundles)
+        if (verifyLautBundleForPathInfo(*this, bundle, store, lautPublicKeys))
             good++;
     return good;
 }

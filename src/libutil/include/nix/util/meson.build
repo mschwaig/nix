@@ -87,6 +87,7 @@ headers = [ config_pub_h ] + files(
   'result.hh',
   'serialise.hh',
   'signals.hh',
+  'signature/laut.hh',
   'signature/local-keys.hh',
   'signature/signer.hh',
   'socket.hh',

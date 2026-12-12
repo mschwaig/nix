@@ -536,6 +536,21 @@ public:
     void queryPathInfo(const StorePath & path, Callback<ref<const ValidPathInfo>> callback) noexcept;
 
     /**
+     * Query verified `ValidPathInfo` (typically a `NarInfo`) for `storePath`
+     * from a laut direct-IA bundle collection keyed by `drvModuloHashHex`
+     * (`laut/nix-ia-drv-modulo/<drvModuloHashHex>`), fetching and verifying
+     * once per derivation rather than once per output.
+     *
+     * Stores that do not serve laut collections yield `nullptr`, allowing
+     * callers to fall back to `queryPathInfo()`.
+     */
+    virtual void queryLautPathInfo(
+        const std::string & drvModuloHashHex,
+        const StorePath & storePath,
+        const LautPublicKeys & lautPublicKeys,
+        Callback<std::shared_ptr<const ValidPathInfo>> callback) noexcept;
+
+    /**
      * Version of queryPathInfo() that only queries the local narinfo cache and not
      * the actual store.
      *

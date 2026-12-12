@@ -3,6 +3,7 @@
 
 #include "nix/util/types.hh"
 #include "nix/util/logging.hh"
+#include "nix/util/signature/laut.hh"
 #include "nix/store/store-api.hh"
 #include "nix/store/build.hh"
 #include "nix/store/derived-path-map.hh"
@@ -235,6 +236,16 @@ private:
      */
     std::map<StorePath, bool> pathContentsGoodCache;
 
+    /**
+     * Map from input-addressed derivation output paths (discovered from
+     * derivations realized by this worker) to their derivation's 64-char hex
+     * `nix-ia-drv-modulo` hash, so `PathSubstitutionGoal` can query
+     * `laut/nix-ia-drv-modulo/<hash>` in one round-trip without `.narinfo`.
+     */
+    std::map<StorePath, std::string> iaOutputToDrvModuloHash;
+    StorePathSet indexedIaDrvs;
+    std::optional<LautPublicKeys> lautPublicKeys;
+
 public:
     /**
      * The pool to run substituters on, started on first use.
@@ -297,6 +308,17 @@ public:
 
     Worker(Store & store, Store & evalStore);
     ~Worker();
+
+    /**
+     * Index `drvPath` and its transitive input derivations so output store
+     * paths can be resolved to their `nix-ia-drv-modulo` lookup hash during
+     * substitution.
+     */
+    void registerIaDrvClosure(const StorePath & drvPath, const Derivation & drv);
+
+    std::optional<std::string> lookupIaDrvModuloHash(const StorePath & storePath) const;
+
+    const LautPublicKeys & getLautPublicKeys();
 
 private:
     template<class G, typename... Args>

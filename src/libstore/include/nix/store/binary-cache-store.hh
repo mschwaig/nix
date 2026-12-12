@@ -2,6 +2,7 @@
 ///@file
 
 #include "nix/util/compression-settings.hh"
+#include "nix/util/signature/laut.hh"
 #include "nix/store/store-api.hh"
 #include "nix/store/log-store.hh"
 
@@ -99,6 +100,15 @@ private:
     void anchor() override;
 
     std::vector<std::unique_ptr<Signer>> signers;
+    std::vector<LautSecretKey> lautSigners;
+
+    struct LautDrvCacheEntry
+    {
+        bool done = false;
+        std::map<StorePath, ref<NarInfo>> outputs;
+        std::vector<std::pair<StorePath, std::shared_ptr<Callback<std::shared_ptr<const ValidPathInfo>>>>> waiters;
+    };
+    Sync<std::map<std::string, LautDrvCacheEntry>> lautDrvCache;
 
 protected:
 
@@ -198,7 +208,16 @@ private:
      * the closure invariant, so all of the path's references must
      * already be valid in the store.
      */
-    void uploadNarInfo(ref<NarInfo> narInfo);
+    void uploadNarInfo(ref<NarInfo> narInfo, bool publishLaut = true);
+
+    /**
+     * Sign and publish one `laut/nix-ia-drv-modulo/<drvModuloHashHex>` bundle
+     * per configured laut signer covering all supplied outputs of the
+     * derivation.
+     */
+    void uploadLautBundlesForDerivation(
+        const std::string & drvModuloHashHex,
+        const std::vector<std::pair<std::string, ref<const NarInfo>>> & outputs);
 
     ref<const ValidPathInfo> addToStoreCommon(
         Source & narSource, RepairFlag repair, CheckSigsFlag checkSigs, fun<ValidPathInfo(HashResult)> mkInfo);
@@ -214,6 +233,12 @@ public:
 
     void queryPathInfoUncached(
         const StorePath & path, Callback<std::shared_ptr<const ValidPathInfo>> callback) noexcept override;
+
+    void queryLautPathInfo(
+        const std::string & drvModuloHashHex,
+        const StorePath & storePath,
+        const LautPublicKeys & lautPublicKeys,
+        Callback<std::shared_ptr<const ValidPathInfo>> callback) noexcept override;
 
     std::optional<StorePath> queryPathFromHashPart(const std::string & hashPart) override;
 

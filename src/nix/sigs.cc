@@ -1,4 +1,5 @@
 #include "nix/util/signals.hh"
+#include "nix/util/signature/laut.hh"
 #include "nix/cmd/command.hh"
 #include "nix/main/shared.hh"
 #include "nix/store/store-open.hh"
@@ -149,6 +150,7 @@ static auto rCmdSign = registerCommand2<CmdSign>({"store", "sign"});
 struct CmdKeyGenerateSecret : Command
 {
     std::string keyName;
+    LautKeyAlgorithm keyType = LautKeyAlgorithm::Ed25519Ph;
 
     CmdKeyGenerateSecret()
     {
@@ -158,6 +160,13 @@ struct CmdKeyGenerateSecret : Command
             .labels = {"name"},
             .handler = {&keyName},
             .required = true,
+        });
+
+        addFlag({
+            .longName = "key-type",
+            .description = "Cryptographic key algorithm (`ed25519` or `ecdsa-p384`). Defaults to `ed25519`.",
+            .labels = {"algorithm"},
+            .handler = {[this](std::string s) { keyType = parseLautKeyAlgorithm(s); }},
         });
     }
 
@@ -176,12 +185,27 @@ struct CmdKeyGenerateSecret : Command
     void run() override
     {
         logger->stop();
-        writeFull(getStandardOutput(), SecretKey::generate(keyName).to_string());
+        if (keyType == LautKeyAlgorithm::Ed25519Ph)
+            writeFull(getStandardOutput(), SecretKey::generate(keyName).to_string());
+        else
+            writeFull(getStandardOutput(), LautSecretKey::generate(keyName, keyType).toString());
     }
 };
 
 struct CmdKeyConvertSecretToPublic : Command
 {
+    std::string keyName = "local";
+
+    CmdKeyConvertSecretToPublic()
+    {
+        addFlag({
+            .longName = "key-name",
+            .description = "Key name to use when converting an unnamed PEM private key.",
+            .labels = {"name"},
+            .handler = {&keyName},
+        });
+    }
+
     std::string description() override
     {
         return "generate a public key for verifying store paths from a secret key read from standard input";
@@ -196,9 +220,15 @@ struct CmdKeyConvertSecretToPublic : Command
 
     void run() override
     {
-        SecretKey secretKey(drainFD(STDIN_FILENO));
+        auto raw = drainFD(STDIN_FILENO);
         logger->stop();
-        writeFull(getStandardOutput(), secretKey.toPublicKey().to_string());
+        try {
+            SecretKey secretKey(raw);
+            writeFull(getStandardOutput(), secretKey.toPublicKey().to_string());
+        } catch (Error &) {
+            auto lautKey = LautSecretKey::parse(raw, keyName);
+            writeFull(getStandardOutput(), lautKey.toPublicKey().toSpecString());
+        }
     }
 };
 

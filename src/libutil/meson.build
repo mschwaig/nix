@@ -212,6 +212,7 @@ sources = [ config_priv_h ] + files(
   'processes.cc',
   'register-library-versions.cc',
   'serialise.cc',
+  'signature/laut.cc',
   'signature/local-keys.cc',
   'signature/signer.cc',
   'source-accessor.cc',

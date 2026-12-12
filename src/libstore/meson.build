@@ -298,6 +298,7 @@ sources = files(
   'http-binary-cache-store.cc',
   'indirect-root-store.cc',
   'keys.cc',
+  'laut.cc',
   'legacy-ssh-store.cc',
   'local-binary-cache-store.cc',
   'local-fs-store.cc',

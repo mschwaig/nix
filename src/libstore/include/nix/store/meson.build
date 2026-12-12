@@ -58,6 +58,7 @@ headers = [ config_pub_h ] + files(
   'http-binary-cache-store.hh',
   'indirect-root-store.hh',
   'keys.hh',
+  'laut.hh',
   'legacy-ssh-store.hh',
   'length-prefixed-protocol-helper.hh',
   'local-binary-cache-store.hh',
