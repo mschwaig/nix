@@ -17,7 +17,7 @@ struct TestStoreDirConfig
 
 } // namespace
 
-TEST(LautIaDirect, SignAndVerifyMultiOutputMlDsa65Dsse)
+TEST(LautIaDirect, SignAndVerifyMultiOutputMlDsa65V2)
 {
     TestStoreDirConfig holder;
     const StoreDirConfig & store = holder.cfg;
@@ -65,10 +65,10 @@ TEST(LautIaDirect, SignAndVerifyMultiOutputMlDsa65Dsse)
 
     auto line = createLautIaDirectBundle(drvHash, outputs, store, sk, "2.37");
     auto parsed = nlohmann::json::parse(line);
-    EXPECT_FALSE(parsed.contains("mediaType"));
-    EXPECT_EQ(parsed["payloadType"], LAUT_PAYLOAD_TYPE);
-    ASSERT_EQ(parsed["signatures"].size(), 1U);
-    EXPECT_EQ(parsed["signatures"][0]["keyid"], pk.keyId());
+    EXPECT_EQ(parsed["mediaType"], LAUT_BUNDLE_MEDIA_TYPE);
+    EXPECT_FALSE(parsed.contains("dsseEnvelope"));
+    EXPECT_TRUE(parsed["verificationMaterial"]["publicKey"]["signature"]["signature"].is_string());
+    EXPECT_EQ(parsed["payload"]["payloadType"], LAUT_PAYLOAD_TYPE);
 
     auto verified = verifyLautIaDirectBundleLine(drvHash, line, store, trusted);
     ASSERT_TRUE(verified.has_value());
@@ -84,42 +84,42 @@ TEST(LautIaDirect, SignAndVerifyMultiOutputMlDsa65Dsse)
     EXPECT_EQ(gotOut->checkLautSignatures(store, trusted), 1U);
     EXPECT_EQ(gotOut->checkLautSignatures(store, untrusted), 0U);
 
-    // Omitted keyid falls back and still verifies.
-    auto noKeyid = parsed;
-    noKeyid["signatures"][0].erase("keyid");
-    EXPECT_TRUE(verifyLautIaDirectBundleLine(drvHash, noKeyid.dump(), store, trusted).has_value());
-
-    // Wrong keyid routes away (O(1) miss).
-    auto wrongKeyid = parsed;
-    wrongKeyid["signatures"][0]["keyid"] = otherSk.toPublicKey().keyId();
-    EXPECT_FALSE(verifyLautIaDirectBundleLine(drvHash, wrongKeyid.dump(), store, trusted).has_value());
-
-    // Spoofing trusted keyid on an untrusted signature is rejected (hint is not an authority).
-    auto otherLine = createLautIaDirectBundle(drvHash, outputs, store, otherSk, "2.37");
-    auto spoofed = nlohmann::json::parse(otherLine);
-    spoofed["signatures"][0]["keyid"] = pk.keyId();
-    EXPECT_FALSE(verifyLautIaDirectBundleLine(drvHash, spoofed.dump(), store, trusted).has_value());
+    // Optional RFC 3161 timestamps field on publicKey is accepted.
+    auto withTimestamps = parsed;
+    withTimestamps["verificationMaterial"]["publicKey"]["timestamps"] = nlohmann::json::array();
+    EXPECT_TRUE(verifyLautIaDirectBundleLine(drvHash, withTimestamps.dump(), store, trusted).has_value());
 
     // Wrong lookup hash is rejected.
     EXPECT_FALSE(verifyLautIaDirectBundleLine(std::string(64, 'f'), line, store, trusted).has_value());
     // Untrusted key is rejected.
     EXPECT_FALSE(verifyLautIaDirectBundleLine(drvHash, line, store, untrusted).has_value());
-    // Unknown top-level field (including Sigstore mediaType) is rejected.
-    auto withMediaType = parsed;
-    withMediaType["mediaType"] = "application/vnd.dev.sigstore.bundle.v2.0+json";
-    EXPECT_FALSE(verifyLautIaDirectBundleLine(drvHash, withMediaType.dump(), store, trusted).has_value());
+    // Unknown top-level field is rejected.
+    auto extraField = parsed;
+    extraField["extra"] = 1;
+    EXPECT_FALSE(verifyLautIaDirectBundleLine(drvHash, extraField.dump(), store, trusted).has_value());
+    // Logged v2.0 bundle (transparencyLogProof) is rejected by direct verifier.
+    auto logged = parsed;
+    logged["verificationMaterial"] = {
+        {"transparencyLogProof",
+         {{"proof", "AAAA"}, {"signature", parsed["verificationMaterial"]["publicKey"]["signature"]}}}};
+    EXPECT_FALSE(verifyLautIaDirectBundleLine(drvHash, logged.dump(), store, trusted).has_value());
+    // Classical v0.3 mediaType is rejected.
+    auto v03 = parsed;
+    v03["mediaType"] = "application/vnd.dev.sigstore.bundle.v0.3+json";
+    EXPECT_FALSE(verifyLautIaDirectBundleLine(drvHash, v03.dump(), store, trusted).has_value());
 
     // Non-empty criticalFeatures is rejected even if validly signed.
-    auto parsedEnv = parsed;
-    auto payloadStr = decodeDsseBase64(parsedEnv["payload"].get<std::string>());
+    auto parsedBundle = parsed;
+    auto payloadStr = decodeDsseBase64(parsedBundle["payload"]["payload"].get<std::string>());
     auto stmt = nlohmann::json::parse(payloadStr);
     stmt["predicate"]["buildDefinition"]["externalParameters"]["criticalFeatures"] = nlohmann::json::array({"gpu"});
     auto mutatedPayload = stmt.dump();
-    auto mutatedSig = sk.signPae(dssePae(LAUT_PAYLOAD_TYPE, mutatedPayload));
-    parsedEnv["payload"] = base64::encode(std::as_bytes(std::span(mutatedPayload.data(), mutatedPayload.size())));
-    parsedEnv["signatures"][0]["sig"] =
+    auto mutatedSig = sk.signDirectV2Pae(dssePae(LAUT_PAYLOAD_TYPE, mutatedPayload));
+    parsedBundle["payload"]["payload"] =
+        base64::encode(std::as_bytes(std::span(mutatedPayload.data(), mutatedPayload.size())));
+    parsedBundle["verificationMaterial"]["publicKey"]["signature"]["signature"] =
         base64::encode(std::as_bytes(std::span(mutatedSig.data(), mutatedSig.size())));
-    EXPECT_FALSE(verifyLautIaDirectBundleLine(drvHash, parsedEnv.dump(), store, trusted).has_value());
+    EXPECT_FALSE(verifyLautIaDirectBundleLine(drvHash, parsedBundle.dump(), store, trusted).has_value());
 }
 
 TEST(LautIaDirect, RejectsDuplicateJsonKeys)

@@ -15,6 +15,7 @@ namespace nix {
 
 struct StoreDirConfig;
 
+inline constexpr std::string_view LAUT_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v2.0+json";
 inline constexpr std::string_view LAUT_PAYLOAD_TYPE = "application/vnd.in-toto+json";
 inline constexpr std::string_view LAUT_STATEMENT_TYPE = "https://in-toto.io/Statement/v1";
 inline constexpr std::string_view LAUT_PREDICATE_TYPE = "https://slsa.dev/provenance/v1";
@@ -32,7 +33,7 @@ std::string makeLautIaCachePath(std::string_view drvModuloHashHex);
 /// Parse a JSON document while rejecting duplicate object keys at all depths.
 std::optional<nlohmann::json> parseLautJsonUnique(std::string_view text);
 
-/// Build and sign a compact single-line plain DSSE v1.0 JSON string
+/// Build and sign a compact single-line direct Sigstore Bundle v2.0 JSON string
 /// (ML-DSA-65) for an input-addressed derivation (`ia/v1`) covering all supplied
 /// outputs.
 std::string createLautIaDirectBundle(
@@ -49,12 +50,12 @@ struct VerifiedLautIaBundle
 };
 
 /**
- * Verify a single JSONL plain DSSE v1.0 line for an `ia/v1` claim.
+ * Verify a single JSONL direct Sigstore Bundle v2.0 line for an `ia/v1` claim.
  *
  * When `expectedDrvModuloHashHex` is non-empty, requires
  * `resolvedInput.digest["nix-ia-drv-modulo"] == expectedDrvModuloHashHex`.
- * Returns `std::nullopt` if malformed, carrying a `mediaType` (e.g. a Sigstore
- * bundle), untrusted, or rejected by admission rules.
+ * Returns `std::nullopt` if malformed, unsupported `mediaType` / logged bundle,
+ * untrusted, or rejected by admission rules.
  */
 std::optional<VerifiedLautIaBundle> verifyLautIaDirectBundleLine(
     std::string_view expectedDrvModuloHashHex,

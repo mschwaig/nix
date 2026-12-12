@@ -10,8 +10,9 @@
 namespace nix {
 
 /**
- * Post-quantum ML-DSA-65 (FIPS 204, NIST Level 3) verifying key for plain
- * DSSE v1.0 signatures over in-toto/SLSA statements.
+ * Post-quantum ML-DSA-65 (FIPS 204, NIST Level 3) verifying key for direct
+ * Sigstore Bundle v2.0 (`application/vnd.dev.sigstore.bundle.v2.0+json`)
+ * signatures.
  */
 struct LautPublicKey
 {
@@ -29,17 +30,15 @@ struct LautPublicKey
     /// Lowercase 64-char hex SHA-256 of `spkiDer`.
     std::string spkiFingerprintHex() const;
 
-    /// Non-authoritative DSSE `keyid` hint (`sha256:<spkiFingerprintHex()>`).
-    std::string keyId() const;
-
     /// `urn:laut:builder:sha256:<spkiFingerprintHex()>`.
     std::string builderId() const;
 
     /// Single-line public key spec (`<name>:ml-dsa-65:<base64-spki-der>`).
     std::string toSpecString() const;
 
-    /// Verify a pure FIPS 204 ML-DSA-65 signature (empty context) over DSSE `pae`.
-    bool verifyPae(std::string_view pae, std::string_view sigBytes) const;
+    /// Verify a direct Sigstore Bundle v2.0 ML-DSA-65 signature over `pae`
+    /// (signing `"sigstore.dev/v1\0" || SHA256(SHA256(pae))`, empty context).
+    bool verifyDirectV2Pae(std::string_view pae, std::string_view sigBytes) const;
 
     auto operator<=>(const LautPublicKey &) const = default;
 };
@@ -47,7 +46,8 @@ struct LautPublicKey
 using LautPublicKeys = std::vector<LautPublicKey>;
 
 /**
- * Post-quantum ML-DSA-65 (FIPS 204) signing key for plain DSSE v1.0 signatures.
+ * Post-quantum ML-DSA-65 (FIPS 204) signing key for direct Sigstore Bundle
+ * v2.0 signatures.
  */
 struct LautSecretKey
 {
@@ -70,13 +70,17 @@ struct LautSecretKey
     /// Format as RFC 9881 PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`).
     std::string toString() const;
 
-    /// Sign DSSE Pre-Authentication Encoding bytes with pure FIPS 204 ML-DSA-65
-    /// (empty context).
-    std::string signPae(std::string_view pae) const;
+    /// Sign DSSE Pre-Authentication Encoding bytes as a direct Sigstore Bundle
+    /// v2.0 ML-DSA-65 signature over `"sigstore.dev/v1\0" || SHA256(SHA256(pae))`.
+    std::string signDirectV2Pae(std::string_view pae) const;
 };
 
 /// Construct DSSE v1 Pre-Authentication Encoding bytes.
 std::string dssePae(std::string_view payloadType, std::string_view payload);
+
+/// Construct the 48-byte direct Sigstore Bundle v2.0 signing preimage:
+/// `"sigstore.dev/v1\0" || SHA256(SHA256(pae))`.
+std::string sigstoreV2DirectSigningBytes(std::string_view pae);
 
 /// Decode standard or URL-safe Base64 with or without padding.
 std::string decodeDsseBase64(std::string_view text);

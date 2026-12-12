@@ -403,21 +403,26 @@ std::string createLautIaDirectBundle(
 
     std::string payloadBytes = statement.dump();
     std::string paeBytes = dssePae(LAUT_PAYLOAD_TYPE, payloadBytes);
-    std::string sigBytes = key.signPae(paeBytes);
+    std::string sigBytes = key.signDirectV2Pae(paeBytes);
 
-    nlohmann::json envelope = {
-        {"payloadType", std::string(LAUT_PAYLOAD_TYPE)},
-        {"payload", base64::encode(std::as_bytes(std::span(payloadBytes.data(), payloadBytes.size())))},
-        {"signatures",
-         nlohmann::json::array({
-             {
-                 {"keyid", pub.keyId()},
-                 {"sig", base64::encode(std::as_bytes(std::span(sigBytes.data(), sigBytes.size())))},
-             },
-         })},
+    nlohmann::json bundle = {
+        {"mediaType", std::string(LAUT_BUNDLE_MEDIA_TYPE)},
+        {"verificationMaterial",
+         {
+             {"publicKey",
+              {
+                  {"signature",
+                   {{"signature", base64::encode(std::as_bytes(std::span(sigBytes.data(), sigBytes.size())))}}},
+              }},
+         }},
+        {"payload",
+         {
+             {"payloadType", std::string(LAUT_PAYLOAD_TYPE)},
+             {"payload", base64::encode(std::as_bytes(std::span(payloadBytes.data(), payloadBytes.size())))},
+         }},
     };
 
-    return envelope.dump();
+    return bundle.dump();
 }
 
 std::optional<VerifiedLautIaBundle> verifyLautIaDirectBundleLine(
@@ -429,55 +434,57 @@ std::optional<VerifiedLautIaBundle> verifyLautIaDirectBundleLine(
     if (publicKeys.empty() || bundleLine.empty() || bundleLine.size() > LAUT_MAX_OBJECT_BYTES)
         return std::nullopt;
 
-    auto envOpt = parseLautJsonUnique(bundleLine);
-    if (!envOpt || !envOpt->is_object())
+    auto bundleOpt = parseLautJsonUnique(bundleLine);
+    if (!bundleOpt || !bundleOpt->is_object())
         return std::nullopt;
-    const auto & env = *envOpt;
+    const auto & bundle = *bundleOpt;
 
-    // Plain DSSE v1.0 carries strictly `payloadType`, `payload`, `signatures`
-    // (lines carrying `mediaType`, such as Sigstore bundles, are cleanly skipped).
-    for (auto & [k, _] : env.items()) {
-        if (k != "payloadType" && k != "payload" && k != "signatures")
+    // Reject unknown top-level container fields (matches Rust `deny_unknown_fields`).
+    for (auto & [k, _] : bundle.items()) {
+        if (k != "mediaType" && k != "verificationMaterial" && k != "payload")
             return std::nullopt;
     }
 
-    auto ptIt = env.find("payloadType");
-    auto payloadB64It = env.find("payload");
-    auto sigsIt = env.find("signatures");
-    if (ptIt == env.end() || !ptIt->is_string() || ptIt->get_ref<const std::string &>() != LAUT_PAYLOAD_TYPE)
+    auto mtIt = bundle.find("mediaType");
+    if (mtIt == bundle.end() || !mtIt->is_string())
         return std::nullopt;
-    if (payloadB64It == env.end() || !payloadB64It->is_string())
-        return std::nullopt;
-    if (sigsIt == env.end() || !sigsIt->is_array() || sigsIt->size() != 1)
+    if (mtIt->get_ref<const std::string &>() != LAUT_BUNDLE_MEDIA_TYPE)
         return std::nullopt;
 
-    const auto & sigEntry = (*sigsIt)[0];
-    if (!sigEntry.is_object())
+    auto vmIt = bundle.find("verificationMaterial");
+    auto plIt = bundle.find("payload");
+    if (vmIt == bundle.end() || !vmIt->is_object() || plIt == bundle.end() || !plIt->is_object())
         return std::nullopt;
-    for (auto & [k, _] : sigEntry.items()) {
-        if (k != "keyid" && k != "sig")
+
+    // Direct Bundle v2.0 requires `verificationMaterial.publicKey` exclusively
+    // (proto3 `oneof` — reject logged `transparencyLogProof` and unknown fields).
+    if (vmIt->size() != 1)
+        return std::nullopt;
+    auto pkIt = vmIt->find("publicKey");
+    if (pkIt == vmIt->end() || !pkIt->is_object())
+        return std::nullopt;
+    for (auto & [k, _] : pkIt->items()) {
+        if (k != "signature" && k != "timestamps")
             return std::nullopt;
     }
-    auto sigB64It = sigEntry.find("sig");
-    if (sigB64It == sigEntry.end() || !sigB64It->is_string())
+
+    auto sigObjIt = pkIt->find("signature");
+    if (sigObjIt == pkIt->end() || !sigObjIt->is_object() || sigObjIt->size() != 1)
+        return std::nullopt;
+    auto sigB64It = sigObjIt->find("signature");
+    if (sigB64It == sigObjIt->end() || !sigB64It->is_string())
         return std::nullopt;
 
-    // Non-authoritative O(1) key routing via `keyid` before decoding payload:
-    // if `keyid` is present and non-empty, only consider keys matching `keyId()`;
-    // if omitted/empty, fall back to trying all configured keys.
-    std::string_view keyidHint;
-    if (auto kidIt = sigEntry.find("keyid"); kidIt != sigEntry.end()) {
-        if (!kidIt->is_string())
+    const auto & payloadObj = *plIt;
+    for (auto & [k, _] : payloadObj.items()) {
+        if (k != "payloadType" && k != "payload")
             return std::nullopt;
-        keyidHint = kidIt->get_ref<const std::string &>();
     }
-
-    std::vector<const LautPublicKey *> candidates;
-    for (const auto & key : publicKeys) {
-        if (keyidHint.empty() || key.keyId() == keyidHint)
-            candidates.push_back(&key);
-    }
-    if (candidates.empty())
+    auto ptIt = payloadObj.find("payloadType");
+    auto payloadB64It = payloadObj.find("payload");
+    if (ptIt == payloadObj.end() || !ptIt->is_string() || ptIt->get_ref<const std::string &>() != LAUT_PAYLOAD_TYPE)
+        return std::nullopt;
+    if (payloadB64It == payloadObj.end() || !payloadB64It->is_string())
         return std::nullopt;
 
     std::string payloadBytes;
@@ -494,10 +501,10 @@ std::optional<VerifiedLautIaBundle> verifyLautIaDirectBundleLine(
     std::string paeBytes = dssePae(LAUT_PAYLOAD_TYPE, payloadBytes);
 
     const LautPublicKey * matchedKey = nullptr;
-    for (const auto * key : candidates) {
+    for (const auto & key : publicKeys) {
         try {
-            if (key->verifyPae(paeBytes, sigBytes)) {
-                matchedKey = key;
+            if (key.verifyDirectV2Pae(paeBytes, sigBytes)) {
+                matchedKey = &key;
                 break;
             }
         } catch (...) {

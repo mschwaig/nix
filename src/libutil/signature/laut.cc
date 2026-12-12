@@ -138,11 +138,6 @@ std::string LautPublicKey::spkiFingerprintHex() const
     return hashString(HashAlgorithm::SHA256, spkiDer).to_string(HashFormat::Base16, false);
 }
 
-std::string LautPublicKey::keyId() const
-{
-    return "sha256:" + spkiFingerprintHex();
-}
-
 std::string LautPublicKey::builderId() const
 {
     return "urn:laut:builder:sha256:" + spkiFingerprintHex();
@@ -154,23 +149,25 @@ std::string LautPublicKey::toSpecString() const
         name, ":ml-dsa-65:", base64::encode(std::as_bytes(std::span(spkiDer.data(), spkiDer.size()))));
 }
 
-bool LautPublicKey::verifyPae(std::string_view pae, std::string_view sigBytes) const
+bool LautPublicKey::verifyDirectV2Pae(std::string_view pae, std::string_view sigBytes) const
 {
     auto pkey = loadPublicEvp(*this);
     auto mdctx = openssl::EVPMdCtx(::EVP_MD_CTX_new());
     if (!mdctx)
         throw OpenSSLError("creating EVP_MD_CTX: %s");
 
-    // Pure FIPS 204 ML-DSA-65 with empty context over DSSEv1 PAE.
+    // Pure FIPS 204 ML-DSA-65 with empty context over the domain-separated
+    // 48-byte Sigstore v2.0 direct preimage.
     if (::EVP_DigestVerifyInit_ex(mdctx.get(), nullptr, nullptr, nullptr, nullptr, pkey.get(), nullptr) != 1)
         throw OpenSSLError("initializing ML-DSA-65 verify context: %s");
 
+    auto msg = sigstoreV2DirectSigningBytes(pae);
     int rc = ::EVP_DigestVerify(
         mdctx.get(),
         reinterpret_cast<const unsigned char *>(sigBytes.data()),
         sigBytes.size(),
-        reinterpret_cast<const unsigned char *>(pae.data()),
-        pae.size());
+        reinterpret_cast<const unsigned char *>(msg.data()),
+        msg.size());
     if (rc != 1)
         ::ERR_clear_error();
     return rc == 1;
@@ -250,7 +247,7 @@ std::string LautSecretKey::toString() const
     return std::string(data, static_cast<size_t>(len));
 }
 
-std::string LautSecretKey::signPae(std::string_view pae) const
+std::string LautSecretKey::signDirectV2Pae(std::string_view pae) const
 {
     auto pkey = loadPrivateEvp(*this);
     auto mdctx = openssl::EVPMdCtx(::EVP_MD_CTX_new());
@@ -260,13 +257,14 @@ std::string LautSecretKey::signPae(std::string_view pae) const
     if (::EVP_DigestSignInit_ex(mdctx.get(), nullptr, nullptr, nullptr, nullptr, pkey.get(), nullptr) != 1)
         throw OpenSSLError("initializing ML-DSA-65 signing context: %s");
 
+    auto msg = sigstoreV2DirectSigningBytes(pae);
     size_t sigLen = 0;
     if (::EVP_DigestSign(
             mdctx.get(),
             nullptr,
             &sigLen,
-            reinterpret_cast<const unsigned char *>(pae.data()),
-            pae.size())
+            reinterpret_cast<const unsigned char *>(msg.data()),
+            msg.size())
         != 1)
         throw OpenSSLError("sizing ML-DSA-65 signature: %s");
     std::string sig(sigLen, '\0');
@@ -274,8 +272,8 @@ std::string LautSecretKey::signPae(std::string_view pae) const
             mdctx.get(),
             reinterpret_cast<unsigned char *>(sig.data()),
             &sigLen,
-            reinterpret_cast<const unsigned char *>(pae.data()),
-            pae.size())
+            reinterpret_cast<const unsigned char *>(msg.data()),
+            msg.size())
         != 1)
         throw OpenSSLError("creating ML-DSA-65 signature: %s");
     sig.resize(sigLen);
@@ -286,6 +284,19 @@ std::string dssePae(std::string_view payloadType, std::string_view payload)
 {
     std::string out = fmt("DSSEv1 %d %s %d ", payloadType.size(), payloadType, payload.size());
     out.append(payload);
+    return out;
+}
+
+std::string sigstoreV2DirectSigningBytes(std::string_view pae)
+{
+    auto inner = hashString(HashAlgorithm::SHA256, pae);
+    std::string_view innerView(reinterpret_cast<const char *>(inner.hash), inner.hashSize);
+    auto outer = hashString(HashAlgorithm::SHA256, innerView);
+    static constexpr std::string_view domain("sigstore.dev/v1\0", 16);
+    std::string out;
+    out.reserve(domain.size() + outer.hashSize);
+    out.append(domain);
+    out.append(reinterpret_cast<const char *>(outer.hash), outer.hashSize);
     return out;
 }
 
